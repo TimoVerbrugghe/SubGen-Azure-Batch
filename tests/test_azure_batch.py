@@ -4,20 +4,27 @@ Tests for Azure Batch Transcription API integration.
 These tests verify the core functionality of the Azure Batch Transcription API client.
 """
 
+import asyncio
 import os
+import ssl
 import sys
 import time
+from datetime import datetime, timezone
+from email.utils import format_datetime
+from types import SimpleNamespace
 from typing import Optional
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
 import requests
+import aiohttp
 
 # Add parent directory to path for imports
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from app.utils.azure_batch_transcriber import (
     AzureBatchTranscriber,
+    AzureSpeechRetrievalError,
     TranscriptionJob,
     TranscriptionResult,
     TranscriptionSegment,
@@ -628,6 +635,198 @@ class TestEnsuredContainersCache:
         # Simulate what upload_audio does after create_container
         transcriber._ensured_containers.add(transcriber.storage_container)
         assert transcriber.storage_container in transcriber._ensured_containers
+
+
+class TestAzureSpeechReadRetries:
+    """Exercise safe retries through the public Azure client methods."""
+
+    @pytest.fixture
+    def client(self, patched_settings):
+        transcriber = AzureBatchTranscriber()
+        session = MagicMock()
+        transcriber._get_session = AsyncMock(return_value=session)
+        with (
+            patch("app.utils.azure_batch_transcriber.asyncio.sleep", new_callable=AsyncMock) as sleep,
+            patch("app.utils.azure_batch_transcriber.random.uniform", return_value=1.0),
+        ):
+            yield transcriber, session, sleep
+
+    @staticmethod
+    def response(status=200, data=None, headers=None):
+        response = MagicMock(status=status, headers=headers or {})
+        response.json = AsyncMock(return_value=data)
+        response.__aenter__ = AsyncMock(return_value=response)
+        response.__aexit__ = AsyncMock(return_value=False)
+        return response
+
+    @staticmethod
+    def job(status="Running", error=None):
+        return {
+            "self": "https://speech.invalid/transcriptions/job",
+            "status": status,
+            "createdDateTime": "2025-01-01T00:00:00Z",
+            "locale": "en-US",
+            "properties": {"error": {"message": error}} if error else {},
+        }
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            aiohttp.ClientConnectorError(MagicMock(), ConnectionResetError()),
+            asyncio.TimeoutError(),
+            ConnectionResetError(),
+        ],
+        ids=["connector-reset", "timeout", "reset"],
+    )
+    async def test_should_retry_transient_connection_errors_once(self, client, failure):
+        transcriber, session, sleep = client
+        session.get.side_effect = [failure, self.response(data=self.job())]
+        result = await transcriber.get_transcription_status("job")
+        assert result.status == TranscriptionStatus.RUNNING
+        assert session.get.call_count == 2
+        sleep.assert_awaited_once_with(1.0)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [408, 429, 500, 503, 599])
+    async def test_should_retry_transient_http_responses(self, client, status):
+        transcriber, session, sleep = client
+        session.get.side_effect = [
+            self.response(status, headers={"Retry-After": "4"}),
+            self.response(data=self.job()),
+        ]
+        assert (await transcriber.get_transcription_status("job")).status == TranscriptionStatus.RUNNING
+        assert session.get.call_count == 2
+        sleep.assert_awaited_once_with(4.0)
+
+    @pytest.mark.asyncio
+    async def test_should_honor_http_date_retry_after(self, client):
+        transcriber, session, sleep = client
+        from app.utils import azure_batch_transcriber as module
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2025, 1, 1, tzinfo=timezone.utc)
+
+        future = format_datetime(datetime(2025, 1, 1, 0, 0, 5, tzinfo=timezone.utc), usegmt=True)
+        session.get.side_effect = [
+            self.response(503, headers={"Retry-After": future}),
+            self.response(data=self.job()),
+        ]
+        with patch.object(module, "datetime", FixedDateTime):
+            await transcriber.get_transcription_status("job")
+        sleep.assert_awaited_once_with(5.0)
+
+    @pytest.mark.asyncio
+    async def test_should_not_retry_before_long_retry_after(self, client):
+        transcriber, session, sleep = client
+        session.get.return_value = self.response(429, headers={"Retry-After": "3600"})
+        with pytest.raises(AzureSpeechRetrievalError, match="after retries"):
+            await transcriber.get_transcription_status("job")
+        assert session.get.call_count == 1
+        sleep.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_should_stop_after_six_transient_failures_without_leaking_url(self, client, caplog):
+        transcriber, session, sleep = client
+        session.get.side_effect = ConnectionResetError("https://example.invalid/?sig=secret")
+        with pytest.raises(AzureSpeechRetrievalError, match="Unable to retrieve Azure transcription status after retries") as error:
+            await transcriber.get_transcription_status("job")
+        assert error.value.operation == "status"
+        assert session.get.call_count == 6
+        assert [call.args[0] for call in sleep.await_args_list] == [1, 2, 4, 8, 15]
+        assert "secret" not in str(error.value)
+        assert "secret" not in caplog.text
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("status", [400, 401, 403, 404])
+    async def test_should_not_retry_permanent_http_errors(self, client, status):
+        transcriber, session, sleep = client
+        session.get.return_value = self.response(status)
+        with pytest.raises(AzureSpeechRetrievalError, match=f"HTTP {status}"):
+            await transcriber.get_transcription_status("job")
+        assert session.get.call_count == 1
+        sleep.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            ssl.SSLCertVerificationError("invalid certificate"),
+            aiohttp.ClientConnectorCertificateError(
+                MagicMock(), ssl.CertificateError("invalid certificate")
+            ),
+        ],
+    )
+    async def test_should_not_retry_certificate_failures(self, client, failure):
+        transcriber, session, sleep = client
+        session.get.side_effect = failure
+        with pytest.raises(type(failure)) as caught:
+            await transcriber.get_transcription_status("job")
+        assert caught.value is failure
+        assert session.get.call_count == 1
+        sleep.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_should_not_retry_azure_failed_status(self, client):
+        transcriber, session, sleep = client
+        session.get.return_value = self.response(data=self.job("Failed", "bad audio"))
+        with pytest.raises(RuntimeError, match="failed: bad audio"):
+            await transcriber.wait_for_transcription("job")
+        assert session.get.call_count == 1
+        sleep.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_should_propagate_cancellation_without_retry(self, client):
+        transcriber, session, sleep = client
+        session.get.side_effect = asyncio.CancelledError()
+        with pytest.raises(asyncio.CancelledError):
+            await transcriber.get_transcription_status("job")
+        assert session.get.call_count == 1
+        sleep.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_should_not_extend_deadline_during_poll_and_retries(self, client):
+        transcriber, session, sleep = client
+        clock = [0.0]
+        sleep.side_effect = lambda delay: clock.__setitem__(0, clock[0] + delay)
+        session.get.side_effect = [
+            self.response(data=self.job()),
+            ConnectionResetError(),
+            ConnectionResetError(),
+        ]
+        with patch("app.utils.azure_batch_transcriber.time", SimpleNamespace(monotonic=lambda: clock[0])):
+            with pytest.raises(AzureSpeechRetrievalError, match="status after retries"):
+                await transcriber.wait_for_transcription("job", poll_interval=2, timeout=4)
+        assert session.get.call_count == 3
+        assert clock[0] == 3
+
+    @pytest.mark.asyncio
+    async def test_should_retry_result_listing_and_signed_download(self, client, caplog):
+        transcriber, session, sleep = client
+        signed_url = "https://storage.invalid/result?sig=secret"
+        session.get.side_effect = [
+            ConnectionResetError(),
+            self.response(data={"values": [{"kind": "Transcription", "links": {"contentUrl": signed_url}}]}),
+            self.response(503),
+            self.response(data={"recognizedPhrases": []}),
+        ]
+        result = await transcriber.get_transcription_result("job")
+        assert result.job_id == "job"
+        assert session.get.call_count == 4
+        assert session.get.call_args_list[2].kwargs == {}
+        assert sleep.await_count == 2
+        assert "secret" not in caplog.text
+
+    @pytest.mark.asyncio
+    async def test_should_not_retry_creation_post(self, client):
+        transcriber, session, sleep = client
+        session.post.side_effect = ConnectionResetError()
+        with pytest.raises(ConnectionResetError):
+            await transcriber.create_transcription("https://storage.invalid/audio", "en-US")
+        assert session.post.call_count == 1
+        sleep.assert_not_awaited()
 
 
 if __name__ == "__main__":

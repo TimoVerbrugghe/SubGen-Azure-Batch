@@ -208,7 +208,7 @@ The following environment variables are available in Docker. They will default t
 | CONCURRENT_TRANSCRIPTIONS | 10 | Maximum number of files processed end-to-end concurrently — covers audio extraction, blob upload, and Azure transcription. Raise to increase throughput; lower to reduce CPU pressure from simultaneous FFmpeg processes. Azure's per-subscription quota is enforced by an internal guard. Bazarr requests are always served before batch jobs in the queue. |
 | TRANSCODE_DIR | '/transcode' | Directory for temp audio files. Mount a volume here to reduce memory usage during batch processing |
 | JOB_POLL_INTERVAL | 30 | Seconds between polling Azure for job status. Azure recommends no more than once per minute. |
-| TRANSCRIPTION_TIMEOUT | 3600 | Maximum seconds to wait for a transcription job before giving up. Combined with JOB_POLL_INTERVAL to determine how many polls are attempted. |
+| TRANSCRIPTION_TIMEOUT | 3600 | Processing time budget in seconds, including queueing and Azure polling and result retrieval. Bazarr requests also enforce this timeout over the complete request. |
 | MAX_CONCURRENT_UPLOADS | 2 | Maximum parallel blob uploads. Keep low to avoid Azure storage write-timeout errors under throttling. |
 | PROCESS_ADDED_MEDIA | False | Process media when added to library (requires webhook integration) |
 | PROCESS_MEDIA_ON_PLAY | False | Process media when played (requires webhook integration) |
@@ -290,6 +290,8 @@ This means a Bazarr request submitted while a 500-file batch is running will be 
 ### Internal Azure Quota Guard
 
 Azure Speech Services imposes a per-subscription limit on simultaneous batch transcription jobs (200 for the S0 tier). An internal semaphore — not user-configurable — enforces this limit around the `create_transcription` → `delete_transcription` window, independent of `CONCURRENT_TRANSCRIPTIONS`. This prevents 429 throttling even if `CONCURRENT_TRANSCRIPTIONS` is set very high.
+
+Azure status and result reads retry temporary connectivity errors and throttling within the remaining time budget. If status cannot be retrieved, SubGen leaves the Azure job and uploaded audio in place because the job may still be running. Use the job ID in the logs or session details to inspect the job and remove the job and blob when safe; retained resources can incur storage or service costs. These retries do not diagnose or fix the underlying network problem.
 
 ### Upload Semaphore
 
