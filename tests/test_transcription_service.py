@@ -160,6 +160,52 @@ class TestPostSaveRefresh:
         transcriber.close.assert_awaited_once()
 
     @pytest.mark.asyncio
+    async def test_should_not_upload_when_deadline_expires_during_extraction(
+        self, file_pipeline, tmp_path
+    ):
+        service, transcriber, _, _, extractor = file_pipeline
+        now = [0.0]
+        extractor.side_effect = lambda *args, **kwargs: now.__setitem__(0, 11) or str(
+            tmp_path / "extracted.ogg"
+        )
+
+        with patch.object(
+            service, "time", SimpleNamespace(monotonic=lambda: now[0])
+        ), pytest.raises(TimeoutError, match="before audio upload"):
+            await service.TranscriptionService.transcribe_file(
+                str(tmp_path / "movie.mkv"), "en"
+            )
+
+        transcriber.upload_audio.assert_not_awaited()
+        transcriber.create_transcription.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_should_not_create_azure_job_when_upload_uses_remaining_budget(
+        self, file_pipeline, tmp_path
+    ):
+        service, transcriber, _, _, _ = file_pipeline
+        now = [0.0]
+
+        async def upload_then_expire(*args, **kwargs):
+            now[0] = 11
+            return "https://storage.invalid/audio", "blob"
+
+        transcriber.upload_audio.side_effect = upload_then_expire
+        with patch.object(
+            service, "time", SimpleNamespace(monotonic=lambda: now[0])
+        ), pytest.raises(
+            TimeoutError, match="before Azure transcription creation"
+        ):
+            await service.TranscriptionService.transcribe_file(
+                str(tmp_path / "movie.mkv"), "en"
+            )
+
+        transcriber.upload_audio.assert_awaited_once()
+        transcriber.create_transcription.assert_not_awaited()
+        transcriber.delete_transcription.assert_not_awaited()
+        transcriber.delete_blob.assert_awaited_once_with("blob")
+
+    @pytest.mark.asyncio
     async def test_should_keep_azure_failed_status_and_clean_completed_job(
         self, file_pipeline, tmp_path
     ):
@@ -860,8 +906,10 @@ class TestAudioTranscriptionLifecycle:
     ) -> Iterator[MagicMock]:
         """Mock subprocess and Azure boundaries while retaining real file cleanup."""
         patched_settings.concurrent_transcriptions = 1
+        patched_settings.max_concurrent_uploads = 1
         monkeypatch.setattr(TranscriptionService, "_sessions", {})
         monkeypatch.setattr(TranscriptionService, "_pipeline_semaphore", None)
+        monkeypatch.setattr(TranscriptionService, "_upload_semaphore", None)
         monkeypatch.setattr(
             TranscriptionService, "_azure_semaphore", asyncio.Semaphore(1)
         )

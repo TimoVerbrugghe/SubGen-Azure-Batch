@@ -10,6 +10,7 @@ It provides async methods for:
 """
 
 import asyncio
+import json
 import logging
 import os
 import random
@@ -257,7 +258,17 @@ class AzureBatchTranscriber:
                         operation,
                         f"Unable to retrieve {labels[operation]}: HTTP {response.status}",
                     )
-                return await response.json()
+                try:
+                    return await response.json()
+                except (
+                    aiohttp.ContentTypeError,
+                    json.JSONDecodeError,
+                    UnicodeDecodeError,
+                ):
+                    raise AzureSpeechRetrievalError(
+                        operation,
+                        f"Unable to parse {labels[operation]} response (HTTP {response.status})",
+                    ) from None
 
         for attempt in range(1, _GET_MAX_ATTEMPTS + 1):
             remaining = None if deadline is None else deadline - time.monotonic()

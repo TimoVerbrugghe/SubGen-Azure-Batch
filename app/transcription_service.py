@@ -278,6 +278,12 @@ class TranscriptionService:
             cls._upload_semaphore = asyncio.Semaphore(limit)
         return cls._upload_semaphore
 
+    @staticmethod
+    def _ensure_transcription_deadline(deadline: float, stage: str) -> None:
+        """Stop a transcription before starting another stage after its time budget."""
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Transcription timed out {stage}")
+
     @classmethod
     def get_all_sessions(cls) -> Dict[str, TranscriptionSession]:
         """Get all active sessions."""
@@ -453,6 +459,7 @@ class TranscriptionService:
         try:
             await cls._get_pipeline_semaphore().acquire(priority=priority)
             pipeline_acquired = True
+            cls._ensure_transcription_deadline(deadline, "before audio extraction")
             # Update status
             await cls.update_job_status(session.id, job.id, JobStatus.EXTRACTING)
 
@@ -500,7 +507,9 @@ class TranscriptionService:
             preserve_remote = False
             try:
                 # Upload to Azure
-                audio_url, blob_name = await transcriber.upload_audio(ogg_path)
+                async with cls._get_upload_semaphore():
+                    cls._ensure_transcription_deadline(deadline, "before audio upload")
+                    audio_url, blob_name = await transcriber.upload_audio(ogg_path)
                 job.blob_name = blob_name
                 logger.info(
                     f"[Session {session.id}] [{job.id}] Uploaded to Azure: {blob_name}"
@@ -511,6 +520,9 @@ class TranscriptionService:
                 azure_sem = cls._get_azure_semaphore()
                 await azure_sem.acquire()
                 try:
+                    cls._ensure_transcription_deadline(
+                        deadline, "before Azure transcription creation"
+                    )
                     azure_job = await transcriber.create_transcription(
                         audio_url=audio_url,
                         locale=azure_locale,
@@ -665,6 +677,7 @@ class TranscriptionService:
         # Bazarr uses priority=0 (see transcribe_audio_data) so it always goes first.
         await cls._get_pipeline_semaphore().acquire(priority=1)
         try:
+            cls._ensure_transcription_deadline(deadline, "before audio extraction")
             # Extract audio
             await cls.update_job_status(session.id, job.id, JobStatus.EXTRACTING)
             audio_path = await extract_audio(
@@ -694,6 +707,7 @@ class TranscriptionService:
                     )
 
                 async with upload_semaphore:
+                    cls._ensure_transcription_deadline(deadline, "before audio upload")
                     audio_url, blob_name = await transcriber.upload_audio(audio_path)
                 job.blob_name = blob_name
                 logger.info(
@@ -711,6 +725,9 @@ class TranscriptionService:
                 azure_sem = cls._get_azure_semaphore()
                 await azure_sem.acquire()
                 try:
+                    cls._ensure_transcription_deadline(
+                        deadline, "before Azure transcription creation"
+                    )
                     azure_job = await transcriber.create_transcription(
                         audio_url=audio_url,
                         locale=azure_locale,

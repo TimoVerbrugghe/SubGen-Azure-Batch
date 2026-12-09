@@ -750,6 +750,39 @@ class TestAzureSpeechReadRetries:
         sleep.assert_not_awaited()
 
     @pytest.mark.asyncio
+    async def test_should_sanitize_malformed_signed_result_response(self, client, caplog):
+        transcriber, session, sleep = client
+        signed_url = "https://storage.invalid/result?sig=secret"
+        files_response = self.response(
+            data={
+                "values": [
+                    {
+                        "kind": "Transcription",
+                        "links": {"contentUrl": signed_url},
+                    }
+                ]
+            }
+        )
+        result_response = self.response()
+        result_response.json.side_effect = aiohttp.ContentTypeError(
+            request_info=SimpleNamespace(real_url=signed_url),
+            history=(),
+            message=f"unexpected response from {signed_url}",
+        )
+        session.get.side_effect = [files_response, result_response]
+
+        with pytest.raises(
+            AzureSpeechRetrievalError, match="Unable to parse Azure transcription result"
+        ) as caught:
+            await transcriber.get_transcription_result("job")
+
+        assert caught.value.operation == "result-download"
+        assert "secret" not in str(caught.value)
+        assert "secret" not in caplog.text
+        assert session.get.call_count == 2
+        sleep.assert_not_awaited()
+
+    @pytest.mark.asyncio
     @pytest.mark.parametrize(
         "failure",
         [

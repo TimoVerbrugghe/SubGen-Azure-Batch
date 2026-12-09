@@ -291,7 +291,7 @@ This means a Bazarr request submitted while a 500-file batch is running will be 
 
 Azure Speech Services imposes a per-subscription limit on simultaneous batch transcription jobs (200 for the S0 tier). An internal semaphore — not user-configurable — enforces this limit around the `create_transcription` → `delete_transcription` window, independent of `CONCURRENT_TRANSCRIPTIONS`. This prevents 429 throttling even if `CONCURRENT_TRANSCRIPTIONS` is set very high.
 
-Azure status and result reads retry temporary connectivity errors and throttling within the remaining time budget. If status cannot be retrieved, SubGen leaves the Azure job and uploaded audio in place because the job may still be running. Use the job ID in the logs or session details to inspect the job and remove the job and blob when safe; retained resources can incur storage or service costs. These retries do not diagnose or fix the underlying network problem.
+Azure status and result reads retry temporary connectivity errors and throttling within the remaining time budget. If the budget expires before upload or job creation, SubGen stops before starting that Azure operation and cleans up any uploaded blob. If status cannot be retrieved, SubGen leaves the Azure job and uploaded audio in place because the job may still be running. Use the job ID in the logs or session details to inspect the job and remove the job and blob when safe; retained resources can incur storage or service costs. These retries do not diagnose or fix the underlying network problem.
 
 ### Upload Semaphore
 
