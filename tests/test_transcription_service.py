@@ -138,8 +138,9 @@ class TestPostSaveRefresh:
         factory.assert_called_once_with()
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("missing", [False, True])
     async def test_should_preserve_remote_resources_when_status_retrieval_fails(
-        self, file_pipeline, tmp_path
+        self, file_pipeline, tmp_path, missing
     ):
         service, transcriber, _, _, _ = file_pipeline
         error = AzureSpeechRetrievalError(
@@ -151,6 +152,8 @@ class TestPostSaveRefresh:
             if transcriber.get_transcription_status.await_count == 1:
                 raise error
             await reconciled.wait()
+            if missing:
+                raise AzureSpeechRetrievalError("status", "HTTP 404", status_code=404)
             return SimpleNamespace(status=SimpleNamespace(value="Succeeded"))
 
         transcriber.get_transcription_status.side_effect = status_after_failure
@@ -183,8 +186,57 @@ class TestPostSaveRefresh:
             azure_semaphore._value
             == service.TranscriptionService._AZURE_MAX_CONCURRENT_JOBS
         )
-        transcriber.delete_transcription.assert_awaited_once_with("azure-job")
+        if missing:
+            transcriber.delete_transcription.assert_not_awaited()
+        else:
+            transcriber.delete_transcription.assert_awaited_once_with("azure-job")
         transcriber.delete_blob.assert_awaited_once_with("blob")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize(
+        "error",
+        [
+            AzureSpeechRetrievalError("status", "HTTP 403", status_code=403),
+            AzureSpeechRetrievalError("status", "HTTP 404"),
+            AzureSpeechRetrievalError("result-list", "HTTP 404", status_code=404),
+        ],
+        ids=["forbidden", "unstructured-404", "other-operation-404"],
+    )
+    async def test_should_retry_unknown_status_without_releasing_reservation(
+        self, file_pipeline, tmp_path, error
+    ):
+        service, transcriber, _, _, _ = file_pipeline
+        retrying = asyncio.Event()
+        resume = asyncio.Event()
+
+        async def status(*args, **kwargs):
+            if transcriber.get_transcription_status.await_count <= 2:
+                raise error
+            return SimpleNamespace(status=SimpleNamespace(value="Succeeded"))
+
+        async def wait_for_retry(delay):
+            retrying.set()
+            await resume.wait()
+
+        transcriber.get_transcription_status.side_effect = status
+        session = await service.TranscriptionService.create_session()
+        with patch.object(service.asyncio, "sleep", side_effect=wait_for_retry):
+            with pytest.raises(AzureSpeechRetrievalError):
+                await service.TranscriptionService.transcribe_file(
+                    str(tmp_path / "movie.mkv"), "en", session_id=session.id
+                )
+            await retrying.wait()
+            semaphore = service.TranscriptionService._get_azure_semaphore()
+            assert (
+                semaphore._value
+                == service.TranscriptionService._AZURE_MAX_CONCURRENT_JOBS - 1
+            )
+            transcriber.delete_blob.assert_not_awaited()
+            resume.set()
+            await asyncio.gather(
+                *tuple(service.TranscriptionService._azure_reconciliation_tasks)
+            )
+        assert semaphore._value == service.TranscriptionService._AZURE_MAX_CONCURRENT_JOBS
 
     @pytest.mark.asyncio
     async def test_should_not_upload_when_deadline_expires_during_extraction(
@@ -1186,8 +1238,9 @@ class TestAudioTranscriptionLifecycle:
         assert subsequent_job.status == JobStatus.COMPLETED
 
     @pytest.mark.asyncio
+    @pytest.mark.parametrize("missing", [False, True])
     async def test_should_preserve_remote_resources_on_status_retrieval_failure(
-        self, audio_pipeline: MagicMock
+        self, audio_pipeline: MagicMock, missing: bool
     ) -> None:
         error = AzureSpeechRetrievalError(
             "status", "Unable to retrieve Azure transcription status after retries"
@@ -1198,6 +1251,8 @@ class TestAudioTranscriptionLifecycle:
             if audio_pipeline.get_transcription_status.await_count == 1:
                 raise error
             await reconciled.wait()
+            if missing:
+                raise AzureSpeechRetrievalError("status", "HTTP 404", status_code=404)
             return MagicMock(status=MagicMock(value="Succeeded"))
 
         audio_pipeline.get_transcription_status.side_effect = status_after_failure
@@ -1222,7 +1277,10 @@ class TestAudioTranscriptionLifecycle:
         await asyncio.gather(*tuple(TranscriptionService._azure_reconciliation_tasks))
 
         assert azure_semaphore._value == 1
-        audio_pipeline.delete_transcription.assert_awaited_once_with("azure-job")
+        if missing:
+            audio_pipeline.delete_transcription.assert_not_awaited()
+        else:
+            audio_pipeline.delete_transcription.assert_awaited_once_with("azure-job")
         audio_pipeline.delete_blob.assert_awaited_once_with("test-blob")
 
 

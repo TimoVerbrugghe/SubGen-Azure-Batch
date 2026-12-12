@@ -278,7 +278,7 @@ class TranscriptionService:
         blob_name: str | None,
         azure_semaphore: asyncio.Semaphore,
     ) -> None:
-        """Keep an unknown Azure job reserved until its terminal status is confirmed."""
+        """Keep an unknown Azure job reserved until it is terminal or absent."""
         task = asyncio.create_task(
             cls._reconcile_azure_job(azure_job_id, blob_name, azure_semaphore),
             name=f"azure-quota-reconcile-{azure_job_id}",
@@ -298,27 +298,45 @@ class TranscriptionService:
         try:
             poll_interval = max(1, get_settings().job_poll_interval)
             while True:
+                missing = False
                 try:
                     azure_job = await transcriber.get_transcription_status(azure_job_id)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - any unknown status retains quota
-                    logger.warning(
-                        "Unable to reconcile Azure job %s status; keeping its quota "
-                        "reservation and retrying: %s",
-                        azure_job_id,
-                        type(exc).__name__,
-                    )
+                    if (
+                        isinstance(exc, AzureSpeechRetrievalError)
+                        and exc.operation == "status"
+                        and exc.status_code == 404
+                    ):
+                        missing = True
+                        status = None
+                    else:
+                        logger.warning(
+                            "Unable to reconcile Azure job %s status; keeping its quota "
+                            "reservation and retrying: %s",
+                            azure_job_id,
+                            type(exc).__name__,
+                        )
+                        await asyncio.sleep(poll_interval)
+                        continue
                 else:
                     status = getattr(azure_job.status, "value", azure_job.status)
-                    if status in ("Succeeded", "Failed"):
+                if missing or status in ("Succeeded", "Failed"):
+                    if missing:
+                        logger.info(
+                            "Azure job %s no longer exists; releasing its quota reservation",
+                            azure_job_id,
+                        )
+                    else:
                         logger.info(
                             "Azure job %s reached terminal status %s; releasing its "
                             "quota reservation",
                             azure_job_id,
                             status,
                         )
-                        azure_semaphore.release()
+                    azure_semaphore.release()
+                    if not missing:
                         try:
                             await transcriber.delete_transcription(azure_job_id)
                         except Exception as exc:  # noqa: BLE001 - keep reconciling cleanup
@@ -327,16 +345,16 @@ class TranscriptionService:
                                 azure_job_id,
                                 type(exc).__name__,
                             )
-                        if blob_name:
-                            try:
-                                await transcriber.delete_blob(blob_name)
-                            except Exception as exc:  # noqa: BLE001 - keep reconciling cleanup
-                                logger.warning(
-                                    "Failed to delete blob for reconciled Azure job %s: %s",
-                                    azure_job_id,
-                                    type(exc).__name__,
-                                )
-                        return
+                    if blob_name:
+                        try:
+                            await transcriber.delete_blob(blob_name)
+                        except Exception as exc:  # noqa: BLE001 - keep reconciling cleanup
+                            logger.warning(
+                                "Failed to delete blob for reconciled Azure job %s: %s",
+                                azure_job_id,
+                                type(exc).__name__,
+                            )
+                    return
 
                 await asyncio.sleep(poll_interval)
         finally:
