@@ -72,6 +72,9 @@ def file_pipeline(
     monkeypatch.setattr(service.TranscriptionService, "_lock", asyncio.Lock())
     for name in ("_pipeline_semaphore", "_upload_semaphore", "_azure_semaphore"):
         monkeypatch.setattr(service.TranscriptionService, name, None)
+    monkeypatch.setattr(
+        service.TranscriptionService, "_azure_reconciliation_tasks", set()
+    )
     with (
         patch.object(service, "get_settings", return_value=mock_settings),
         patch.object(service, "extract_audio", new=extractor),
@@ -142,7 +145,15 @@ class TestPostSaveRefresh:
         error = AzureSpeechRetrievalError(
             "status", "Unable to retrieve Azure transcription status after retries"
         )
-        transcriber.get_transcription_status.side_effect = error
+        reconciled = asyncio.Event()
+
+        async def status_after_failure(*args, **kwargs):
+            if transcriber.get_transcription_status.await_count == 1:
+                raise error
+            await reconciled.wait()
+            return SimpleNamespace(status=SimpleNamespace(value="Succeeded"))
+
+        transcriber.get_transcription_status.side_effect = status_after_failure
         transcriber.close.side_effect = OSError("close failed")
         session = await service.TranscriptionService.create_session()
         with pytest.raises(AzureSpeechRetrievalError) as caught:
@@ -158,6 +169,22 @@ class TestPostSaveRefresh:
         transcriber.delete_transcription.assert_not_awaited()
         transcriber.delete_blob.assert_not_awaited()
         transcriber.close.assert_awaited_once()
+        azure_semaphore = service.TranscriptionService._get_azure_semaphore()
+        assert azure_semaphore._value == (
+            service.TranscriptionService._AZURE_MAX_CONCURRENT_JOBS - 1
+        )
+
+        reconciled.set()
+        await asyncio.gather(
+            *tuple(service.TranscriptionService._azure_reconciliation_tasks)
+        )
+
+        assert (
+            azure_semaphore._value
+            == service.TranscriptionService._AZURE_MAX_CONCURRENT_JOBS
+        )
+        transcriber.delete_transcription.assert_awaited_once_with("azure-job")
+        transcriber.delete_blob.assert_awaited_once_with("blob")
 
     @pytest.mark.asyncio
     async def test_should_not_upload_when_deadline_expires_during_extraction(
@@ -913,6 +940,7 @@ class TestAudioTranscriptionLifecycle:
         monkeypatch.setattr(
             TranscriptionService, "_azure_semaphore", asyncio.Semaphore(1)
         )
+        monkeypatch.setattr(TranscriptionService, "_azure_reconciliation_tasks", set())
         transcriber = MagicMock()
         transcriber.directories = []
         transcriber.audio_inputs = []
@@ -1164,7 +1192,15 @@ class TestAudioTranscriptionLifecycle:
         error = AzureSpeechRetrievalError(
             "status", "Unable to retrieve Azure transcription status after retries"
         )
-        audio_pipeline.get_transcription_status.side_effect = error
+        reconciled = asyncio.Event()
+
+        async def status_after_failure(*args, **kwargs):
+            if audio_pipeline.get_transcription_status.await_count == 1:
+                raise error
+            await reconciled.wait()
+            return MagicMock(status=MagicMock(value="Succeeded"))
+
+        audio_pipeline.get_transcription_status.side_effect = status_after_failure
         audio_pipeline.close.side_effect = OSError("close failed")
         with pytest.raises(AzureSpeechRetrievalError) as caught:
             await TranscriptionService.transcribe_audio_data(
@@ -1179,6 +1215,15 @@ class TestAudioTranscriptionLifecycle:
         audio_pipeline.delete_blob.assert_not_awaited()
         audio_pipeline.close.assert_awaited_once()
         assert not await asyncio.to_thread(audio_pipeline.directories[0].exists)
+        azure_semaphore = TranscriptionService._get_azure_semaphore()
+        assert azure_semaphore._value == 0
+
+        reconciled.set()
+        await asyncio.gather(*tuple(TranscriptionService._azure_reconciliation_tasks))
+
+        assert azure_semaphore._value == 1
+        audio_pipeline.delete_transcription.assert_awaited_once_with("azure-job")
+        audio_pipeline.delete_blob.assert_awaited_once_with("test-blob")
 
 
 if __name__ == "__main__":
