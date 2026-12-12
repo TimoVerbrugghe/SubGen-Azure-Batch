@@ -10,8 +10,9 @@ Tests cover:
 
 import asyncio
 import io
+import time
 import wave
-from collections.abc import Iterator
+from collections.abc import Awaitable, Callable, Iterator
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,6 +31,66 @@ from app.utils.azure_batch_transcriber import (
     AzureSpeechRetrievalError,
     TranscriptionResult,
 )
+
+
+async def assert_reconciliation_honors_cooldowns(
+    transcriber: MagicMock, run: Callable[[], Awaitable[object]], cancel: bool
+) -> None:
+    """Verify both the initial and subsequent cooldown keep the reservation held."""
+    import app.transcription_service as service
+
+    clock = [100.0]
+    waiting = asyncio.Queue()
+    resume = asyncio.Event()
+
+    async def sleep(delay):
+        await waiting.put(delay)
+        await resume.wait()
+        resume.clear()
+        clock[0] += delay
+
+    async def status(*args, **kwargs):
+        count = transcriber.get_transcription_status.await_count
+        if count == 1:
+            if cancel:
+                transcriber._status_retry_in_progress = True
+                transcriber._status_retry_not_before = 3700.0
+                raise asyncio.CancelledError
+            raise AzureSpeechRetrievalError(
+                "status", "HTTP 429", status_code=429, retry_not_before=3700.0
+            )
+        if count == 2:
+            raise AzureSpeechRetrievalError(
+                "status", "HTTP 429", status_code=429, retry_not_before=3760.0
+            )
+        return SimpleNamespace(status=SimpleNamespace(value="Succeeded"))
+
+    transcriber.get_transcription_status.side_effect = status
+    with (
+        patch.object(
+            service, "time", SimpleNamespace(monotonic=lambda: clock[0], time=time.time)
+        ),
+        patch.object(service.asyncio, "sleep", side_effect=sleep),
+    ):
+        expected = asyncio.CancelledError if cancel else AzureSpeechRetrievalError
+        with pytest.raises(expected):
+            await run()
+        semaphore = service.TranscriptionService._get_azure_semaphore()
+        reserved_value = semaphore._value
+        assert await waiting.get() == 3600
+        assert transcriber.get_transcription_status.await_count == 1
+        assert semaphore._value == reserved_value
+        transcriber.delete_blob.assert_not_awaited()
+        resume.set()
+        assert await waiting.get() == 60
+        assert transcriber.get_transcription_status.await_count == 2
+        assert semaphore._value == reserved_value
+        resume.set()
+        await asyncio.gather(
+            *tuple(service.TranscriptionService._azure_reconciliation_tasks)
+        )
+        assert semaphore._value == reserved_value + 1
+        transcriber.delete_blob.assert_awaited_once()
 
 
 @pytest.fixture
@@ -88,6 +149,20 @@ def file_pipeline(
 
 class TestPostSaveRefresh:
     """Verify refresh timing and independent outcomes through the public service."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancel", [False, True])
+    async def test_should_honor_reconciliation_cooldowns_for_file(
+        self, file_pipeline, tmp_path, cancel
+    ):
+        service, transcriber, _, _, _ = file_pipeline
+        await assert_reconciliation_honors_cooldowns(
+            transcriber,
+            lambda: service.TranscriptionService.transcribe_file(
+                str(tmp_path / "movie.mkv"), "en"
+            ),
+            cancel,
+        )
 
     @pytest.mark.asyncio
     async def test_should_refresh_only_after_subtitle_is_persisted_and_keep_completed_status(
@@ -974,6 +1049,19 @@ class TestTranscriptionServiceConcurrency:
 
 class TestAudioTranscriptionLifecycle:
     """Exercise ASR cleanup and candidate forwarding through the public service."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancel", [False, True])
+    async def test_should_honor_reconciliation_cooldowns_for_audio(
+        self, audio_pipeline, cancel
+    ):
+        await assert_reconciliation_honors_cooldowns(
+            audio_pipeline,
+            lambda: TranscriptionService.transcribe_audio_data(
+                b"\x00\x01", "en", JobSource.BAZARR
+            ),
+            cancel,
+        )
 
     @pytest.fixture
     def audio_pipeline(

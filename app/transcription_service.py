@@ -277,10 +277,13 @@ class TranscriptionService:
         azure_job_id: str,
         blob_name: str | None,
         azure_semaphore: asyncio.Semaphore,
+        retry_not_before: float | None = None,
     ) -> None:
         """Keep an unknown Azure job reserved until it is terminal or absent."""
         task = asyncio.create_task(
-            cls._reconcile_azure_job(azure_job_id, blob_name, azure_semaphore),
+            cls._reconcile_azure_job(
+                azure_job_id, blob_name, azure_semaphore, retry_not_before
+            ),
             name=f"azure-quota-reconcile-{azure_job_id}",
         )
         cls._azure_reconciliation_tasks.add(task)
@@ -292,11 +295,16 @@ class TranscriptionService:
         azure_job_id: str,
         blob_name: str | None,
         azure_semaphore: asyncio.Semaphore,
+        retry_not_before: float | None,
     ) -> None:
         """Poll an Azure job until its quota reservation can safely be released."""
         transcriber = AzureBatchTranscriber()
         try:
             poll_interval = max(1, get_settings().job_poll_interval)
+            if retry_not_before is not None:
+                delay = retry_not_before - time.monotonic()
+                if delay > 0:
+                    await asyncio.sleep(delay)
             while True:
                 missing = False
                 try:
@@ -318,7 +326,17 @@ class TranscriptionService:
                             azure_job_id,
                             type(exc).__name__,
                         )
-                        await asyncio.sleep(poll_interval)
+                        retry_not_before = (
+                            exc.retry_not_before
+                            if isinstance(exc, AzureSpeechRetrievalError)
+                            else None
+                        )
+                        delay = (
+                            max(poll_interval, retry_not_before - time.monotonic())
+                            if retry_not_before is not None
+                            else poll_interval
+                        )
+                        await asyncio.sleep(delay)
                         continue
                 else:
                     status = getattr(azure_job.status, "value", azure_job.status)
@@ -602,6 +620,7 @@ class TranscriptionService:
 
             transcriber = AzureBatchTranscriber()
             preserve_remote = False
+            retry_not_before = None
             try:
                 # Upload to Azure
                 async with cls._get_upload_semaphore():
@@ -639,9 +658,13 @@ class TranscriptionService:
                         )
                     except asyncio.CancelledError:
                         preserve_remote = transcriber._status_retry_in_progress is True
+                        if preserve_remote:
+                            retry_not_before = transcriber._status_retry_not_before
                         raise
-                    except Exception:
+                    except Exception as exc:
                         preserve_remote = job._preserve_azure_resources
+                        if isinstance(exc, AzureSpeechRetrievalError):
+                            retry_not_before = exc.retry_not_before
                         raise
 
                     # Update job with results
@@ -670,7 +693,10 @@ class TranscriptionService:
                     finally:
                         if preserve_remote and job.azure_job_id:
                             cls._schedule_azure_job_reconciliation(
-                                job.azure_job_id, job.blob_name, azure_sem
+                                job.azure_job_id,
+                                job.blob_name,
+                                azure_sem,
+                                retry_not_before,
                             )
                         else:
                             azure_sem.release()
@@ -801,6 +827,7 @@ class TranscriptionService:
 
             transcriber = AzureBatchTranscriber()
             preserve_remote = False
+            retry_not_before = None
             try:
                 upload_semaphore = cls._get_upload_semaphore()
                 if upload_semaphore.locked():
@@ -846,9 +873,13 @@ class TranscriptionService:
                         )
                     except asyncio.CancelledError:
                         preserve_remote = transcriber._status_retry_in_progress is True
+                        if preserve_remote:
+                            retry_not_before = transcriber._status_retry_not_before
                         raise
-                    except Exception:
+                    except Exception as exc:
                         preserve_remote = job._preserve_azure_resources
+                        if isinstance(exc, AzureSpeechRetrievalError):
+                            retry_not_before = exc.retry_not_before
                         raise
 
                     # Generate SRT content
@@ -910,7 +941,10 @@ class TranscriptionService:
                     finally:
                         if preserve_remote and job.azure_job_id:
                             cls._schedule_azure_job_reconciliation(
-                                job.azure_job_id, job.blob_name, azure_sem
+                                job.azure_job_id,
+                                job.blob_name,
+                                azure_sem,
+                                retry_not_before,
                             )
                         else:
                             azure_sem.release()

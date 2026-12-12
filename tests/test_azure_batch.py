@@ -722,10 +722,58 @@ class TestAzureSpeechReadRetries:
     async def test_should_not_retry_before_long_retry_after(self, client):
         transcriber, session, sleep = client
         session.get.return_value = self.response(429, headers={"Retry-After": "3600"})
-        with pytest.raises(AzureSpeechRetrievalError, match="after retries") as caught:
+        with (
+            patch(
+                "app.utils.azure_batch_transcriber.time",
+                SimpleNamespace(monotonic=lambda: 100),
+            ),
+            pytest.raises(AzureSpeechRetrievalError, match="after retries") as caught,
+        ):
             await transcriber.get_transcription_status("job")
         assert caught.value.status_code == 429
+        assert caught.value.retry_not_before == 3700
         assert session.get.call_count == 1
+        sleep.assert_not_awaited()
+
+    @pytest.mark.asyncio
+    async def test_should_retain_retry_deadline_when_status_retry_is_cancelled(self, client):
+        transcriber, session, sleep = client
+        session.get.return_value = self.response(429, headers={"Retry-After": "4"})
+        sleep.side_effect = asyncio.CancelledError
+        with (
+            patch(
+                "app.utils.azure_batch_transcriber.time",
+                SimpleNamespace(monotonic=lambda: 100),
+            ),
+            pytest.raises(asyncio.CancelledError),
+        ):
+            await transcriber.get_transcription_status("job")
+        assert transcriber._status_retry_in_progress is True
+        assert transcriber._status_retry_not_before == 104
+
+    @pytest.mark.asyncio
+    async def test_should_retain_http_date_cooldown_when_processing_deadline_is_short(
+        self, client
+    ):
+        transcriber, session, sleep = client
+        from app.utils import azure_batch_transcriber as module
+
+        class FixedDateTime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return cls(2025, 1, 1, tzinfo=timezone.utc)
+
+        future = format_datetime(
+            datetime(2025, 1, 1, 0, 0, 5, tzinfo=timezone.utc), usegmt=True
+        )
+        session.get.return_value = self.response(429, headers={"Retry-After": future})
+        with (
+            patch.object(module, "datetime", FixedDateTime),
+            patch.object(module, "time", SimpleNamespace(monotonic=lambda: 100)),
+            pytest.raises(AzureSpeechRetrievalError) as caught,
+        ):
+            await transcriber.get_transcription_status("job", deadline=102)
+        assert caught.value.retry_not_before == 105
         sleep.assert_not_awaited()
 
     @pytest.mark.asyncio
