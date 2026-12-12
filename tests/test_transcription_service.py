@@ -360,6 +360,43 @@ class TestPostSaveRefresh:
         transcriber.delete_blob.assert_awaited_once_with("blob")
 
     @pytest.mark.asyncio
+    async def test_should_clean_up_when_file_waits_past_azure_quota_deadline(
+        self, file_pipeline, tmp_path, monkeypatch
+    ):
+        service, transcriber, _, _, _ = file_pipeline
+        semaphore = asyncio.Semaphore(0)
+        monkeypatch.setattr(service.TranscriptionService, "_azure_semaphore", semaphore)
+        now = [0.0]
+
+        async def upload(*args, **kwargs):
+            now[0] = 9.99
+            return "https://storage.invalid/audio", "blob"
+
+        transcriber.upload_audio.side_effect = upload
+        session = await service.TranscriptionService.create_session()
+        with (
+            patch.object(service, "time", SimpleNamespace(monotonic=lambda: now[0])),
+            pytest.raises(TimeoutError, match="before Azure transcription creation"),
+        ):
+            await asyncio.wait_for(
+                service.TranscriptionService.transcribe_file(
+                    str(tmp_path / "movie.mkv"), "en", session_id=session.id
+                ),
+                timeout=1,
+            )
+
+        assert next(iter(session.jobs.values())).status == JobStatus.FAILED
+        assert semaphore._value == 0
+        assert service.TranscriptionService._get_pipeline_semaphore()._value == (
+            service.get_settings().concurrent_transcriptions
+        )
+        transcriber.create_transcription.assert_not_awaited()
+        transcriber.delete_transcription.assert_not_awaited()
+        transcriber.delete_blob.assert_awaited_once_with("blob")
+        transcriber.close.assert_awaited_once()
+        assert not (tmp_path / "extracted.ogg").exists()
+
+    @pytest.mark.asyncio
     async def test_should_keep_azure_failed_status_and_clean_completed_job(
         self, file_pipeline, tmp_path
     ):
@@ -1135,6 +1172,43 @@ class TestAudioTranscriptionLifecycle:
             ),
         ):
             yield transcriber
+
+    @pytest.mark.asyncio
+    async def test_should_clean_up_when_audio_waits_past_azure_quota_deadline(
+        self, audio_pipeline, patched_settings, monkeypatch
+    ):
+        import app.transcription_service as service
+
+        patched_settings.transcription_timeout = 10
+        semaphore = asyncio.Semaphore(0)
+        monkeypatch.setattr(TranscriptionService, "_azure_semaphore", semaphore)
+        now = [0.0]
+
+        async def upload(*args, **kwargs):
+            now[0] = 9.99
+            return "https://example.com/audio", "test-blob"
+
+        audio_pipeline.upload_audio.side_effect = upload
+        with (
+            patch.object(service, "time", SimpleNamespace(monotonic=lambda: now[0])),
+            pytest.raises(TimeoutError, match="before Azure transcription creation"),
+        ):
+            await asyncio.wait_for(
+                TranscriptionService.transcribe_audio_data(
+                    b"\x00\x01", "en", JobSource.BAZARR
+                ),
+                timeout=1,
+            )
+
+        session = next(iter(TranscriptionService._sessions.values()))
+        assert next(iter(session.jobs.values())).status == JobStatus.FAILED
+        assert semaphore._value == 0
+        assert TranscriptionService._get_pipeline_semaphore()._value == 1
+        audio_pipeline.create_transcription.assert_not_awaited()
+        audio_pipeline.delete_transcription.assert_not_awaited()
+        audio_pipeline.delete_blob.assert_awaited_once_with("test-blob")
+        audio_pipeline.close.assert_awaited_once()
+        assert not audio_pipeline.directories[0].exists()
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("raw_pcm", [False, True])

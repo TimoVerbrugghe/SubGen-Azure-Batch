@@ -634,7 +634,14 @@ class TranscriptionService:
                 # Create transcription job, guarded by the internal Azure quota semaphore
                 await cls.update_job_status(session.id, job.id, JobStatus.TRANSCRIBING)
                 azure_sem = cls._get_azure_semaphore()
-                await azure_sem.acquire()
+                try:
+                    await asyncio.wait_for(
+                        azure_sem.acquire(), timeout=max(0, deadline - time.monotonic())
+                    )
+                except asyncio.TimeoutError:  # noqa: UP041
+                    raise TimeoutError(
+                        "Transcription timed out before Azure transcription creation"
+                    ) from None
                 try:
                     cls._ensure_transcription_deadline(
                         deadline, "before Azure transcription creation"
@@ -852,7 +859,14 @@ class TranscriptionService:
 
                 # Guard against exceeding the Azure per-subscription concurrent job quota
                 azure_sem = cls._get_azure_semaphore()
-                await azure_sem.acquire()
+                try:
+                    await asyncio.wait_for(
+                        azure_sem.acquire(), timeout=max(0, deadline - time.monotonic())
+                    )
+                except asyncio.TimeoutError:  # noqa: UP041
+                    raise TimeoutError(
+                        "Transcription timed out before Azure transcription creation"
+                    ) from None
                 try:
                     cls._ensure_transcription_deadline(
                         deadline, "before Azure transcription creation"
