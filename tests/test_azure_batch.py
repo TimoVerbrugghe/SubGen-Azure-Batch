@@ -722,8 +722,9 @@ class TestAzureSpeechReadRetries:
     async def test_should_not_retry_before_long_retry_after(self, client):
         transcriber, session, sleep = client
         session.get.return_value = self.response(429, headers={"Retry-After": "3600"})
-        with pytest.raises(AzureSpeechRetrievalError, match="after retries"):
+        with pytest.raises(AzureSpeechRetrievalError, match="after retries") as caught:
             await transcriber.get_transcription_status("job")
+        assert caught.value.status_code == 429
         assert session.get.call_count == 1
         sleep.assert_not_awaited()
 
@@ -734,6 +735,7 @@ class TestAzureSpeechReadRetries:
         with pytest.raises(AzureSpeechRetrievalError, match="Unable to retrieve Azure transcription status after retries") as error:
             await transcriber.get_transcription_status("job")
         assert error.value.operation == "status"
+        assert error.value.status_code is None
         assert session.get.call_count == 6
         assert [call.args[0] for call in sleep.await_args_list] == [1, 2, 4, 8, 15]
         assert "secret" not in str(error.value)
@@ -744,8 +746,9 @@ class TestAzureSpeechReadRetries:
     async def test_should_not_retry_permanent_http_errors(self, client, status):
         transcriber, session, sleep = client
         session.get.return_value = self.response(status)
-        with pytest.raises(AzureSpeechRetrievalError, match=f"HTTP {status}"):
+        with pytest.raises(AzureSpeechRetrievalError, match=f"HTTP {status}") as caught:
             await transcriber.get_transcription_status("job")
+        assert caught.value.status_code == status
         assert session.get.call_count == 1
         sleep.assert_not_awaited()
 

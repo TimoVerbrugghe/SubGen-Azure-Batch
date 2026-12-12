@@ -54,8 +54,11 @@ _GET_ATTEMPT_TIMEOUT = 30.0
 class AzureSpeechRetrievalError(RuntimeError):
     """A read-only Azure Speech request could not be completed."""
 
-    def __init__(self, operation: str, message: str) -> None:
+    def __init__(
+        self, operation: str, message: str, status_code: int | None = None
+    ) -> None:
         self.operation = operation
+        self.status_code = status_code
         super().__init__(message)
 
 
@@ -257,6 +260,7 @@ class AzureBatchTranscriber:
                     raise AzureSpeechRetrievalError(
                         operation,
                         f"Unable to retrieve {labels[operation]}: HTTP {response.status}",
+                        status_code=response.status,
                     )
                 try:
                     return await response.json()
@@ -277,6 +281,7 @@ class AzureBatchTranscriber:
                     operation, f"Unable to retrieve {labels[operation]}: deadline exceeded"
                 )
             retry_after = None
+            status_code = None
             try:
                 timeout = _GET_ATTEMPT_TIMEOUT
                 if remaining is not None:
@@ -290,6 +295,7 @@ class AzureBatchTranscriber:
             except _TransientResponse as exc:
                 reason = f"HTTP {exc.status}"
                 retry_after = _retry_after_seconds(exc.retry_after)
+                status_code = exc.status
             except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, asyncio.TimeoutError, ConnectionResetError) as exc:
                 reason = type(exc).__name__
 
@@ -311,6 +317,7 @@ class AzureBatchTranscriber:
                 raise AzureSpeechRetrievalError(
                     operation,
                     f"Unable to retrieve {labels[operation]} after retries ({reason})",
+                    status_code=status_code,
                 ) from None
             logger.warning(
                 "Azure GET %s attempt %d failed: %s; elapsed=%.2fs remaining=%s retry_in=%.2fs",
