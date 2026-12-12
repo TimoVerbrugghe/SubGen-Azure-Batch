@@ -54,8 +54,16 @@ _GET_ATTEMPT_TIMEOUT = 30.0
 class AzureSpeechRetrievalError(RuntimeError):
     """A read-only Azure Speech request could not be completed."""
 
-    def __init__(self, operation: str, message: str) -> None:
+    def __init__(
+        self,
+        operation: str,
+        message: str,
+        status_code: int | None = None,
+        retry_not_before: float | None = None,
+    ) -> None:
         self.operation = operation
+        self.status_code = status_code
+        self.retry_not_before = retry_not_before
         super().__init__(message)
 
 
@@ -206,6 +214,7 @@ class AzureBatchTranscriber:
 
         self._session: Optional[aiohttp.ClientSession] = None
         self._status_retry_in_progress = False
+        self._status_retry_not_before: float | None = None
 
         # Lazily-created BlobServiceClient, shared across upload and delete within
         # the same job so the connection pool and settings are reused (item 5).
@@ -257,6 +266,7 @@ class AzureBatchTranscriber:
                     raise AzureSpeechRetrievalError(
                         operation,
                         f"Unable to retrieve {labels[operation]}: HTTP {response.status}",
+                        status_code=response.status,
                     )
                 try:
                     return await response.json()
@@ -277,6 +287,7 @@ class AzureBatchTranscriber:
                     operation, f"Unable to retrieve {labels[operation]}: deadline exceeded"
                 )
             retry_after = None
+            status_code = None
             try:
                 timeout = _GET_ATTEMPT_TIMEOUT
                 if remaining is not None:
@@ -284,17 +295,22 @@ class AzureBatchTranscriber:
                 data = await asyncio.wait_for(request(), timeout=timeout)
                 if operation == "status":
                     self._status_retry_in_progress = False
+                    self._status_retry_not_before = None
                 return data
             except (aiohttp.ClientSSLError, aiohttp.ServerFingerprintMismatch, ssl.SSLCertVerificationError):
                 raise
             except _TransientResponse as exc:
                 reason = f"HTTP {exc.status}"
                 retry_after = _retry_after_seconds(exc.retry_after)
+                status_code = exc.status
             except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, asyncio.TimeoutError, ConnectionResetError) as exc:
                 reason = type(exc).__name__
 
             elapsed = time.monotonic() - start
             remaining = None if deadline is None else deadline - time.monotonic()
+            retry_not_before = (
+                time.monotonic() + retry_after if retry_after is not None else None
+            )
             delay = min(_GET_MAX_DELAY, random.uniform(0.5, 1.5) * 2 ** (attempt - 1))
             if retry_after is not None:
                 delay = max(delay, retry_after)
@@ -311,6 +327,8 @@ class AzureBatchTranscriber:
                 raise AzureSpeechRetrievalError(
                     operation,
                     f"Unable to retrieve {labels[operation]} after retries ({reason})",
+                    status_code=status_code,
+                    retry_not_before=retry_not_before,
                 ) from None
             logger.warning(
                 "Azure GET %s attempt %d failed: %s; elapsed=%.2fs remaining=%s retry_in=%.2fs",
@@ -320,6 +338,7 @@ class AzureBatchTranscriber:
             )
             if operation == "status":
                 self._status_retry_in_progress = True
+                self._status_retry_not_before = retry_not_before
             await asyncio.sleep(delay)
 
         raise AssertionError("unreachable")
