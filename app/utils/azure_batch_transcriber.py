@@ -10,12 +10,16 @@ It provides async methods for:
 """
 
 import asyncio
+import json
 import logging
 import os
 import random
+import ssl
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from enum import Enum
 from typing import Any, Dict, List, Optional
 
@@ -41,6 +45,39 @@ except ImportError:
 from app.config import get_settings
 
 logger = logging.getLogger(__name__)
+
+_GET_MAX_ATTEMPTS = 6
+_GET_MAX_DELAY = 15.0
+_GET_ATTEMPT_TIMEOUT = 30.0
+
+
+class AzureSpeechRetrievalError(RuntimeError):
+    """A read-only Azure Speech request could not be completed."""
+
+    def __init__(self, operation: str, message: str) -> None:
+        self.operation = operation
+        super().__init__(message)
+
+
+class _TransientResponse(Exception):
+    def __init__(self, status: int, retry_after: Optional[str]) -> None:
+        self.status = status
+        self.retry_after = retry_after
+
+
+def _retry_after_seconds(value: Optional[str]) -> Optional[float]:
+    if not value:
+        return None
+    value = value.strip()
+    if value.isascii() and value.isdigit():
+        return float(value)
+    try:
+        date = parsedate_to_datetime(value)
+        if date.tzinfo is None:
+            return None
+        return max(0.0, (date - datetime.now(timezone.utc)).total_seconds())
+    except (TypeError, ValueError, OverflowError):
+        return None
 
 
 class TranscriptionStatus(str, Enum):
@@ -168,6 +205,7 @@ class AzureBatchTranscriber:
         self.storage_container = settings.azure.storage_container
 
         self._session: Optional[aiohttp.ClientSession] = None
+        self._status_retry_in_progress = False
 
         # Lazily-created BlobServiceClient, shared across upload and delete within
         # the same job so the connection pool and settings are reused (item 5).
@@ -190,6 +228,101 @@ class AzureBatchTranscriber:
         if self._session is None or self._session.closed:
             self._session = aiohttp.ClientSession()
         return self._session
+
+    async def _get_json(
+        self,
+        url: str,
+        operation: str,
+        *,
+        headers: Optional[Dict[str, str]] = None,
+        deadline: Optional[float] = None,
+    ) -> Dict[str, Any]:
+        """Read a Speech resource with bounded, deadline-aware retries."""
+        session = await self._get_session()
+        start = time.monotonic()
+        labels = {
+            "status": "Azure transcription status",
+            "result-list": "Azure transcription result files",
+            "result-download": "Azure transcription result",
+        }
+
+        async def request() -> Dict[str, Any]:
+            kwargs = {"headers": headers} if headers is not None else {}
+            async with session.get(url, **kwargs) as response:
+                if response.status in (408, 429) or 500 <= response.status <= 599:
+                    raise _TransientResponse(
+                        response.status, response.headers.get("Retry-After")
+                    )
+                if response.status != 200:
+                    raise AzureSpeechRetrievalError(
+                        operation,
+                        f"Unable to retrieve {labels[operation]}: HTTP {response.status}",
+                    )
+                try:
+                    return await response.json()
+                except (
+                    aiohttp.ContentTypeError,
+                    json.JSONDecodeError,
+                    UnicodeDecodeError,
+                ):
+                    raise AzureSpeechRetrievalError(
+                        operation,
+                        f"Unable to parse {labels[operation]} response (HTTP {response.status})",
+                    ) from None
+
+        for attempt in range(1, _GET_MAX_ATTEMPTS + 1):
+            remaining = None if deadline is None else deadline - time.monotonic()
+            if remaining is not None and remaining <= 0:
+                raise AzureSpeechRetrievalError(
+                    operation, f"Unable to retrieve {labels[operation]}: deadline exceeded"
+                )
+            retry_after = None
+            try:
+                timeout = _GET_ATTEMPT_TIMEOUT
+                if remaining is not None:
+                    timeout = min(timeout, remaining)
+                data = await asyncio.wait_for(request(), timeout=timeout)
+                if operation == "status":
+                    self._status_retry_in_progress = False
+                return data
+            except (aiohttp.ClientSSLError, aiohttp.ServerFingerprintMismatch, ssl.SSLCertVerificationError):
+                raise
+            except _TransientResponse as exc:
+                reason = f"HTTP {exc.status}"
+                retry_after = _retry_after_seconds(exc.retry_after)
+            except (aiohttp.ClientConnectionError, aiohttp.ClientPayloadError, asyncio.TimeoutError, ConnectionResetError) as exc:
+                reason = type(exc).__name__
+
+            elapsed = time.monotonic() - start
+            remaining = None if deadline is None else deadline - time.monotonic()
+            delay = min(_GET_MAX_DELAY, random.uniform(0.5, 1.5) * 2 ** (attempt - 1))
+            if retry_after is not None:
+                delay = max(delay, retry_after)
+            if (
+                attempt == _GET_MAX_ATTEMPTS
+                or delay > _GET_MAX_DELAY
+                or (remaining is not None and delay >= remaining)
+            ):
+                logger.warning(
+                    "Azure GET %s stopped after attempt %d: %s; elapsed=%.2fs remaining=%s",
+                    operation, attempt, reason, elapsed,
+                    "unbounded" if remaining is None else f"{max(0, remaining):.2f}s",
+                )
+                raise AzureSpeechRetrievalError(
+                    operation,
+                    f"Unable to retrieve {labels[operation]} after retries ({reason})",
+                ) from None
+            logger.warning(
+                "Azure GET %s attempt %d failed: %s; elapsed=%.2fs remaining=%s retry_in=%.2fs",
+                operation, attempt, reason, elapsed,
+                "unbounded" if remaining is None else f"{max(0, remaining):.2f}s",
+                delay,
+            )
+            if operation == "status":
+                self._status_retry_in_progress = True
+            await asyncio.sleep(delay)
+
+        raise AssertionError("unreachable")
 
     def _get_blob_service_client(self) -> "BlobServiceClient":
         """
@@ -464,11 +597,6 @@ class AzureBatchTranscriber:
 
         url = f"{self.api_base_url}/transcriptions"
         logger.debug(f"Creating transcription with URL: {url}")
-        logger.debug(
-            f"Audio URL: {audio_url[:100]}..."
-            if len(audio_url) > 100
-            else f"Audio URL: {audio_url}"
-        )
         logger.debug(f"Payload: locale={locale}, displayName={display_name}")
 
         async with session.post(url, headers=self.headers, json=payload) as response:
@@ -483,7 +611,9 @@ class AzureBatchTranscriber:
             logger.info(f"Created transcription job: {job.id} (locale={job.locale})")
             return job
 
-    async def get_transcription_status(self, job_id: str) -> TranscriptionJob:
+    async def get_transcription_status(
+        self, job_id: str, *, deadline: Optional[float] = None
+    ) -> TranscriptionJob:
         """
         Get the current status of a transcription job.
 
@@ -493,21 +623,12 @@ class AzureBatchTranscriber:
         Returns:
             Updated TranscriptionJob object.
         """
-        session = await self._get_session()
         url = f"{self.api_base_url}/transcriptions/{job_id}"
-
-        async with session.get(url, headers=self.headers) as response:
-            if response.status != 200:
-                error_text = await response.text()
-                raise RuntimeError(
-                    f"Failed to get transcription status: {response.status} - {error_text}"
-                )
-
-            data = await response.json()
-            return TranscriptionJob.from_api_response(data)
+        data = await self._get_json(url, "status", headers=self.headers, deadline=deadline)
+        return TranscriptionJob.from_api_response(data)
 
     async def get_transcription_result(
-        self, job_id: str, fallback_locale: str = "en-US"
+        self, job_id: str, fallback_locale: str = "en-US", *, deadline: Optional[float] = None
     ) -> TranscriptionResult:
         """
         Get the transcription result for a completed job.
@@ -522,19 +643,11 @@ class AzureBatchTranscriber:
         Returns:
             TranscriptionResult with parsed segments.
         """
-        session = await self._get_session()
-
         # First, get the files list
         files_url = f"{self.api_base_url}/transcriptions/{job_id}/files"
-
-        async with session.get(files_url, headers=self.headers) as response:
-            if response.status != 200:
-                error_text = await response.text()
-                raise RuntimeError(
-                    f"Failed to get transcription files: {response.status} - {error_text}"
-                )
-
-            files_data = await response.json()
+        files_data = await self._get_json(
+            files_url, "result-list", headers=self.headers, deadline=deadline
+        )
 
         # Find the transcription result file
         result_file = None
@@ -549,14 +662,7 @@ class AzureBatchTranscriber:
         # Download the result
         content_url = result_file["links"]["contentUrl"]
 
-        async with session.get(content_url) as response:
-            if response.status != 200:
-                error_text = await response.text()
-                raise RuntimeError(
-                    f"Failed to download transcription result: {response.status} - {error_text}"
-                )
-
-            result_data = await response.json()
+        result_data = await self._get_json(content_url, "result-download", deadline=deadline)
 
         # Parse the result into segments
         segments = []
@@ -624,27 +730,29 @@ class AzureBatchTranscriber:
             TimeoutError: If job doesn't complete within timeout.
             RuntimeError: If job fails.
         """
-        start_time = asyncio.get_event_loop().time()
+        deadline = time.monotonic() + timeout
 
         while True:
-            elapsed = asyncio.get_event_loop().time() - start_time
-            if elapsed > timeout:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
                 raise TimeoutError(
                     f"Transcription job {job_id} timed out after {timeout} seconds"
                 )
 
-            job = await self.get_transcription_status(job_id)
+            job = await self.get_transcription_status(job_id, deadline=deadline)
             logger.debug(f"Job {job_id} status: {job.status}")
 
             if job.status == TranscriptionStatus.SUCCEEDED:
-                return await self.get_transcription_result(job_id, fallback_locale=job.locale)
+                return await self.get_transcription_result(
+                    job_id, fallback_locale=job.locale, deadline=deadline
+                )
 
             if job.status == TranscriptionStatus.FAILED:
                 raise RuntimeError(
                     f"Transcription job {job_id} failed: {job.error_message}"
                 )
 
-            await asyncio.sleep(poll_interval)
+            await asyncio.sleep(min(poll_interval, max(0, deadline - time.monotonic())))
 
     async def delete_transcription(self, job_id: str) -> None:
         """
@@ -743,6 +851,7 @@ async def transcribe_audio(
     """
     transcriber = AzureBatchTranscriber()
     blob_name = None
+    preserve_blob = False
 
     try:
         # Upload audio
@@ -750,7 +859,14 @@ async def transcribe_audio(
 
         # Create and wait for transcription
         job = await transcriber.create_transcription(audio_url, language)
-        result = await transcriber.wait_for_transcription(job.id)
+        try:
+            result = await transcriber.wait_for_transcription(job.id)
+        except AzureSpeechRetrievalError as exc:
+            preserve_blob = exc.operation == "status"
+            raise
+        except (aiohttp.ClientSSLError, aiohttp.ServerFingerprintMismatch, ssl.SSLCertVerificationError):
+            preserve_blob = True
+            raise
 
         # Generate SRT
         srt_content = result.to_srt()
@@ -767,6 +883,19 @@ async def transcribe_audio(
 
     finally:
         # Cleanup blob
-        if blob_name:
-            await transcriber.delete_blob(blob_name)
-        await transcriber.close()
+        try:
+            if blob_name and not preserve_blob:
+                try:
+                    await transcriber.delete_blob(blob_name)
+                except Exception as exc:
+                    logger.warning("Failed to delete Azure blob: %s", type(exc).__name__)
+            elif preserve_blob:
+                logger.warning(
+                    "Preserving Azure job %s and source blob after status retrieval failure; "
+                    "inspect and clean up the resources when safe", job.id
+                )
+        finally:
+            try:
+                await transcriber.close()
+            except Exception as exc:
+                logger.warning("Failed to close Azure client: %s", type(exc).__name__)

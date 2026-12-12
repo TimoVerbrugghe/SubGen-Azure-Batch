@@ -25,7 +25,11 @@ import aiofiles
 
 from app.config import format_duration, get_settings
 from app.utils.audio_extractor import extract_audio, is_video_file, make_temp_dir
-from app.utils.azure_batch_transcriber import AzureBatchTranscriber, TranscriptionResult
+from app.utils.azure_batch_transcriber import (
+    AzureBatchTranscriber,
+    AzureSpeechRetrievalError,
+    TranscriptionResult,
+)
 from app.utils.language_code import LanguageCode
 from app.utils.media_server_client import MediaRefreshContext, MediaServerRefresher
 
@@ -127,6 +131,7 @@ class TranscriptionJob:
     srt_path: Optional[str] = None
     azure_job_id: Optional[str] = None
     blob_name: Optional[str] = None
+    _preserve_azure_resources: bool = field(default=False, repr=False)
     created_at: datetime = field(default_factory=datetime.now)
     started_at: Optional[datetime] = None
     completed_at: Optional[datetime] = None
@@ -272,6 +277,12 @@ class TranscriptionService:
             limit = get_settings().max_concurrent_uploads
             cls._upload_semaphore = asyncio.Semaphore(limit)
         return cls._upload_semaphore
+
+    @staticmethod
+    def _ensure_transcription_deadline(deadline: float, stage: str) -> None:
+        """Stop a transcription before starting another stage after its time budget."""
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"Transcription timed out {stage}")
 
     @classmethod
     def get_all_sessions(cls) -> Dict[str, TranscriptionSession]:
@@ -427,6 +438,7 @@ class TranscriptionService:
         Returns:
             Tuple of (TranscriptionResult, TranscriptionJob).
         """
+        deadline = time.monotonic() + get_settings().transcription_timeout
         temp_dir = await asyncio.to_thread(make_temp_dir, prefix="subgen_transcribe_")
 
         # Create session and job for tracking
@@ -447,6 +459,7 @@ class TranscriptionService:
         try:
             await cls._get_pipeline_semaphore().acquire(priority=priority)
             pipeline_acquired = True
+            cls._ensure_transcription_deadline(deadline, "before audio extraction")
             # Update status
             await cls.update_job_status(session.id, job.id, JobStatus.EXTRACTING)
 
@@ -491,9 +504,12 @@ class TranscriptionService:
             await cls.update_job_status(session.id, job.id, JobStatus.UPLOADING)
 
             transcriber = AzureBatchTranscriber()
+            preserve_remote = False
             try:
                 # Upload to Azure
-                audio_url, blob_name = await transcriber.upload_audio(ogg_path)
+                async with cls._get_upload_semaphore():
+                    cls._ensure_transcription_deadline(deadline, "before audio upload")
+                    audio_url, blob_name = await transcriber.upload_audio(ogg_path)
                 job.blob_name = blob_name
                 logger.info(
                     f"[Session {session.id}] [{job.id}] Uploaded to Azure: {blob_name}"
@@ -504,6 +520,9 @@ class TranscriptionService:
                 azure_sem = cls._get_azure_semaphore()
                 await azure_sem.acquire()
                 try:
+                    cls._ensure_transcription_deadline(
+                        deadline, "before Azure transcription creation"
+                    )
                     azure_job = await transcriber.create_transcription(
                         audio_url=audio_url,
                         locale=azure_locale,
@@ -517,9 +536,16 @@ class TranscriptionService:
                     )
 
                     # Wait for completion with periodic logging
-                    result = await cls._wait_for_transcription_with_logging(
-                        transcriber, azure_job.id, job
-                    )
+                    try:
+                        result = await cls._wait_for_transcription_with_logging(
+                            transcriber, azure_job.id, job, deadline
+                        )
+                    except asyncio.CancelledError:
+                        preserve_remote = transcriber._status_retry_in_progress is True
+                        raise
+                    except Exception:
+                        preserve_remote = job._preserve_azure_resources
+                        raise
 
                     # Update job with results
                     await cls.update_job_status(
@@ -534,7 +560,7 @@ class TranscriptionService:
 
                 finally:
                     try:
-                        if job.azure_job_id:
+                        if job.azure_job_id and not preserve_remote:
                             try:
                                 await transcriber.delete_transcription(job.azure_job_id)
                                 logger.info(
@@ -549,7 +575,7 @@ class TranscriptionService:
 
             finally:
                 try:
-                    if job.blob_name:
+                    if job.blob_name and not preserve_remote:
                         try:
                             await transcriber.delete_blob(job.blob_name)
                             logger.info(
@@ -560,7 +586,16 @@ class TranscriptionService:
                                 f"[Session {session.id}] [{job.id}] Failed to delete blob: {e}"
                             )
                 finally:
-                    await transcriber.close()
+                    if preserve_remote:
+                        logger.warning(
+                            "[%s] Preserving Azure job %s and source blob after status retrieval failure; "
+                            "inspect and clean up the resources when safe",
+                            job.id, job.azure_job_id,
+                        )
+                    try:
+                        await transcriber.close()
+                    except Exception as exc:
+                        logger.warning("[%s] Failed to close Azure client: %s", job.id, type(exc).__name__)
 
         except asyncio.CancelledError:
             if job.status not in (JobStatus.COMPLETED, JobStatus.FAILED):
@@ -615,6 +650,7 @@ class TranscriptionService:
         Media servers are refreshed only after a video subtitle is saved.
         """
         settings = get_settings()
+        deadline = time.monotonic() + settings.transcription_timeout
 
         # Create or get session
         if session_id:
@@ -641,6 +677,7 @@ class TranscriptionService:
         # Bazarr uses priority=0 (see transcribe_audio_data) so it always goes first.
         await cls._get_pipeline_semaphore().acquire(priority=1)
         try:
+            cls._ensure_transcription_deadline(deadline, "before audio extraction")
             # Extract audio
             await cls.update_job_status(session.id, job.id, JobStatus.EXTRACTING)
             audio_path = await extract_audio(
@@ -661,6 +698,7 @@ class TranscriptionService:
             await cls.update_job_status(session.id, job.id, JobStatus.UPLOADING)
 
             transcriber = AzureBatchTranscriber()
+            preserve_remote = False
             try:
                 upload_semaphore = cls._get_upload_semaphore()
                 if upload_semaphore.locked():
@@ -669,6 +707,7 @@ class TranscriptionService:
                     )
 
                 async with upload_semaphore:
+                    cls._ensure_transcription_deadline(deadline, "before audio upload")
                     audio_url, blob_name = await transcriber.upload_audio(audio_path)
                 job.blob_name = blob_name
                 logger.info(
@@ -686,6 +725,9 @@ class TranscriptionService:
                 azure_sem = cls._get_azure_semaphore()
                 await azure_sem.acquire()
                 try:
+                    cls._ensure_transcription_deadline(
+                        deadline, "before Azure transcription creation"
+                    )
                     azure_job = await transcriber.create_transcription(
                         audio_url=audio_url,
                         locale=azure_locale,
@@ -696,9 +738,16 @@ class TranscriptionService:
                         f"[{job.id}] Created Azure job: {azure_job.id} (locale={azure_job.locale})"
                     )
 
-                    result = await cls._wait_for_transcription_with_logging(
-                        transcriber, azure_job.id, job
-                    )
+                    try:
+                        result = await cls._wait_for_transcription_with_logging(
+                            transcriber, azure_job.id, job, deadline
+                        )
+                    except asyncio.CancelledError:
+                        preserve_remote = transcriber._status_retry_in_progress is True
+                        raise
+                    except Exception:
+                        preserve_remote = job._preserve_azure_resources
+                        raise
 
                     # Generate SRT content
                     srt_content = result.to_srt()
@@ -750,21 +799,32 @@ class TranscriptionService:
                     )
 
                 finally:
-                    if job.azure_job_id:
-                        try:
-                            await transcriber.delete_transcription(job.azure_job_id)
-                        except Exception as e:
-                            logger.warning(f"[{job.id}] Failed to delete Azure job: {e}")
-                    azure_sem.release()
+                    try:
+                        if job.azure_job_id and not preserve_remote:
+                            try:
+                                await transcriber.delete_transcription(job.azure_job_id)
+                            except Exception as e:
+                                logger.warning(f"[{job.id}] Failed to delete Azure job: {e}")
+                    finally:
+                        azure_sem.release()
 
             finally:
-                if job.blob_name:
+                if job.blob_name and not preserve_remote:
                     try:
                         await transcriber.delete_blob(job.blob_name)
                     except Exception as e:
                         logger.warning(f"[{job.id}] Failed to delete blob: {e}")
 
-                await transcriber.close()
+                if preserve_remote:
+                    logger.warning(
+                        "[%s] Preserving Azure job %s and source blob after status retrieval failure; "
+                        "inspect and clean up the resources when safe",
+                        job.id, job.azure_job_id,
+                    )
+                try:
+                    await transcriber.close()
+                except Exception as exc:
+                    logger.warning("[%s] Failed to close Azure client: %s", job.id, type(exc).__name__)
 
                 # Cleanup audio file
                 try:
@@ -824,25 +884,34 @@ class TranscriptionService:
         transcriber: AzureBatchTranscriber,
         azure_job_id: str,
         job: TranscriptionJob,
+        deadline: float,
     ) -> TranscriptionResult:
         """Wait for transcription with periodic logging."""
         settings = get_settings()
         poll_interval = settings.job_poll_interval
-        # Derive max polls from timeout so the limit stays consistent even if
-        # JOB_POLL_INTERVAL is changed (e.g. raising it from 30 to 60 seconds
-        # should not silently halve the effective timeout).
-        max_polls = max(1, settings.transcription_timeout // poll_interval)
         poll_count = 0
         last_status = None
         last_log_time = time.time()
 
-        while poll_count < max_polls:
+        while True:
             # Check if job was cancelled
             if job.status == JobStatus.CANCELLED:
                 logger.info(f"[{job.id}] Job was cancelled, stopping poll loop")
                 raise TranscriptionCancelledError("Transcription was cancelled")
 
-            azure_job = await transcriber.get_transcription_status(azure_job_id)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                job._preserve_azure_resources = True
+                raise AzureSpeechRetrievalError(
+                    "status", "Unable to retrieve Azure transcription status: deadline exceeded"
+                )
+            try:
+                azure_job = await transcriber.get_transcription_status(
+                    azure_job_id, deadline=deadline
+                )
+            except Exception:
+                job._preserve_azure_resources = True
+                raise
 
             # Log status changes
             if azure_job.status.value != last_status:
@@ -858,18 +927,15 @@ class TranscriptionService:
             current_time = time.time()
             if current_time - last_log_time >= 30:
                 logger.info(
-                    f"[{job.id}] Transcribing... (poll {poll_count}/{max_polls})"
+                    f"[{job.id}] Transcribing... (poll {poll_count})"
                 )
                 last_log_time = current_time
 
-            await asyncio.sleep(settings.job_poll_interval)
+            await asyncio.sleep(min(poll_interval, max(0, deadline - time.monotonic())))
             poll_count += 1
 
-        if poll_count >= max_polls:
-            raise TimeoutError("Transcription timed out")
-
         return await transcriber.get_transcription_result(
-            azure_job_id, fallback_locale=azure_job.locale
+            azure_job_id, fallback_locale=azure_job.locale, deadline=deadline
         )
 
     @classmethod

@@ -12,6 +12,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
+- Retry transient Azure Speech status and result reads within the transcription time budget; do not upload or create Azure jobs after the budget expires, preserve potentially running resources after status retrieval failures, and sanitize malformed result-response errors.
 - Bazarr subtitle scans are serialized across batches and webhooks and wait for running scheduled jobs. Uncertain scans pause further notifications until SubGen restarts; unmatched paths no longer launch asynchronous full-library update jobs.
 - Bazarr SRT and language-detection responses now send configurable whitespace heartbeats during queueing and Azure processing. ASR processing remains timeout-bounded, disconnected requests clean up known resources, and MCP authentication no longer masks failed streams. Buffered responses remain available with `ASR_KEEPALIVE_INTERVAL=0`.
 - Language detection now uses shared job tracking and the Bazarr-priority queue, honors configured forced languages, reports failures explicitly, and sends Azure v3.2 `languageIdentification` inside transcription properties.
